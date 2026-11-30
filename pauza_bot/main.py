@@ -8,6 +8,7 @@ import logging
 import os
 import re
 from datetime import date, datetime, timezone
+from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -24,6 +25,7 @@ from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
     ErrorEvent,
+    InlineKeyboardMarkup,
     Message,
     ReplyKeyboardRemove,
 )
@@ -33,6 +35,7 @@ from . import db, keyboards, texts
 logger = logging.getLogger("pauza_bot")
 router = Router()
 MOSCOW_TZ = ZoneInfo("Europe/Moscow")
+PROCESS_STARTED = monotonic()
 
 
 def _read_admin_chat_id() -> int:
@@ -136,6 +139,14 @@ def create_bot(token: str) -> Bot:
     )
 
 
+def _startup_chat_id() -> int | None:
+    try:
+        chat_id = int(os.getenv("STARTUP_CHAT_ID", "").strip())
+    except ValueError:
+        return None
+    return chat_id if chat_id > 0 else None
+
+
 async def check_admin_chat(bot: Bot) -> bool:
     """Проверяет Telegram при запуске и отправляет отчёт владельцу."""
     started_at = datetime.now(MOSCOW_TZ)
@@ -158,15 +169,15 @@ async def check_admin_chat(bot: Bot) -> bool:
     except TelegramAPIError:
         logger.exception("Startup check failed")
 
-    raw_chat_id = os.getenv("STARTUP_CHAT_ID", "").strip()
-    if not raw_chat_id.isascii() or not raw_chat_id.isdecimal() or int(raw_chat_id) <= 0:
+    owner_id = _startup_chat_id()
+    if owner_id is None:
         logger.info("Private startup report skipped: set STARTUP_CHAT_ID to a user ID")
         return chat_ok
 
     heading = "🟢 ПАУЗА · Бот запущен" if chat_ok else "🟠 ПАУЗА · Запуск с предупреждением"
     try:
         await bot.send_message(
-            int(raw_chat_id),
+            owner_id,
             "\n".join((
                 f"<b>{heading}</b>",
                 "",
@@ -878,6 +889,126 @@ async def _handle_home_apply(callback: CallbackQuery, state: FSMContext, bot: Bo
     )
     await _edit_screen(bot, callback.message.chat.id, state)
     await callback.answer()
+
+
+def _is_owner_private(chat: Any, user: Any) -> bool:
+    owner_id = _startup_chat_id()
+    return (
+        owner_id is not None
+        and user is not None
+        and chat.type == ChatType.PRIVATE
+        and chat.id == user.id == owner_id
+    )
+
+
+def _owner_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [keyboards.button("🔍 Проверить всё", "owner:all")],
+        [keyboards.button("📡 Telegram и чат", "owner:telegram"),
+         keyboards.button("🗃 База и заявки", "owner:database")],
+        [keyboards.button("✉️ Тест лички", "owner:message")],
+    ])
+
+
+async def _owner_telegram(bot: Bot) -> list[str]:
+    me = await bot.get_me()
+    results = [f"✅ Telegram отвечает · @{html.escape(me.username or 'bot')}"]
+
+    try:
+        member = await bot.get_chat_member(ADMIN_CHAT_ID, me.id)
+        in_chat = member.status not in {"left", "kicked"} and getattr(member, "is_member", True)
+        if in_chat:
+            results.append("✅ Чат тренеров доступен")
+        else:
+            results.append("⚠️ Бот вне чата тренеров")
+    except TelegramAPIError:
+        logger.exception("Owner check: admin chat unavailable")
+        results.append("⚠️ Чат тренеров недоступен")
+
+    try:
+        webhook = await bot.get_webhook_info()
+    except TelegramAPIError:
+        logger.exception("Owner check: webhook unavailable")
+        results.append("⚠️ Статус webhook недоступен")
+        return results
+    if webhook.url:
+        results.append(f"🔔 Webhook настроен · в очереди {webhook.pending_update_count}")
+        if webhook.last_error_date:
+            when = webhook.last_error_date.astimezone(MOSCOW_TZ)
+            results.append(f"⚠️ Последняя ошибка доставки · {when:%d.%m.%Y %H:%M} МСК")
+    else:
+        results.append(f"🔔 Webhook отключён · в очереди {webhook.pending_update_count}")
+    return results
+
+
+async def _owner_database() -> list[str]:
+    async with db.connection() as conn:
+        rows = await conn.fetch("SELECT status, COUNT(*) AS total FROM applications GROUP BY status")
+        notes = await conn.fetchval("SELECT COUNT(*) FROM notes")
+
+    counts = {row["status"]: row["total"] for row in rows}
+    results = [f"✅ База отвечает · заявок {sum(counts.values())} · заметок {notes}"]
+    for status in texts.STATUSES:
+        results.append(f"• {html.escape(texts.STATUS_LABEL.get(status, status))} · {counts.get(status, 0)}")
+    return results
+
+
+@router.message(Command("owner"))
+async def owner_command(message: Message) -> None:
+    if not _is_owner_private(message.chat, message.from_user):
+        return
+    await message.answer(
+        "🛠 <b>ПАУЗА · Панель владельца</b>\n\n"
+        "Проверь связь с Telegram, чат тренеров, базу и доставку в личку.",
+        reply_markup=_owner_keyboard(),
+    )
+
+
+@router.callback_query(F.data.startswith("owner:"))
+async def owner_callback(callback: CallbackQuery, bot: Bot) -> None:
+    message = callback.message
+    if not isinstance(message, Message) or not _is_owner_private(message.chat, callback.from_user):
+        await callback.answer()
+        return
+
+    action = callback.data
+    if action not in {"owner:all", "owner:telegram", "owner:database", "owner:message"}:
+        await callback.answer()
+        return
+    await callback.answer("Проверяю…")
+    if action == "owner:message":
+        await message.answer("✅ <b>ПАУЗА</b> · тестовое сообщение дошло в личку.")
+        return
+
+    now = datetime.now(MOSCOW_TZ)
+    output = ["🛠 <b>ПАУЗА · Результат проверки</b>", f"🕒 {now:%d.%m.%Y %H:%M:%S} МСК"]
+    if action == "owner:all":
+        uptime = int(monotonic() - PROCESS_STARTED)
+        days, seconds = divmod(uptime, 86400)
+        hours, seconds = divmod(seconds, 3600)
+        minutes, seconds = divmod(seconds, 60)
+        output.append(f"⏱ Время работы процесса · {days} д {hours:02}:{minutes:02}:{seconds:02}")
+        revision = os.getenv("RENDER_GIT_COMMIT", "")
+        if revision:
+            output.append(f"📦 Версия · <code>{html.escape(revision[:7])}</code>")
+
+    if action in {"owner:all", "owner:telegram"}:
+        output.append("")
+        try:
+            output.extend(await asyncio.wait_for(_owner_telegram(bot), timeout=8))
+        except (TelegramAPIError, TimeoutError):
+            logger.exception("Owner check: Telegram unavailable")
+            output.append("⚠️ Проверка Telegram завершилась ошибкой или ждала ответ слишком долго.")
+
+    if action in {"owner:all", "owner:database"}:
+        output.append("")
+        try:
+            output.extend(await asyncio.wait_for(_owner_database(), timeout=8))
+        except Exception:
+            logger.exception("Owner check: database unavailable")
+            output.append("⚠️ База не ответила на проверку. Подробности в журнале Render.")
+
+    await message.answer("\n".join(output), reply_markup=_owner_keyboard())
 
 
 @router.message(CommandStart())
