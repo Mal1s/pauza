@@ -137,28 +137,50 @@ def create_bot(token: str) -> Bot:
 
 
 async def check_admin_chat(bot: Bot) -> bool:
-    """Проверяет доступ к чату модераторов и пишет понятную причину в лог."""
+    """Проверяет Telegram при запуске и отправляет отчёт владельцу."""
+    started_at = datetime.now(MOSCOW_TZ)
+    bot_name = "ПАУЗА"
+    telegram_status = "⚠️ Проверка связи не прошла"
+    chat_status = "⚠️ Проверка доступа не прошла"
+    chat_ok = False
     try:
-        chat = await bot.get_chat(ADMIN_CHAT_ID)
         me = await bot.get_me()
+        if me.username:
+            bot_name = f"@{me.username}"
+        telegram_status = "✅ На связи"
+
         member = await bot.get_chat_member(ADMIN_CHAT_ID, me.id)
-        logger.info(
-            "Admin chat OK: id=%s title=%r type=%s, bot status=%s",
-            ADMIN_CHAT_ID,
-            chat.title,
-            chat.type,
-            member.status,
+        chat_ok = member.status not in {"left", "kicked"} and getattr(
+            member, "is_member", True
         )
-        if member.status in {"left", "kicked"}:
-            logger.error("Бот НЕ состоит в админ-чате (status=%s)", member.status)
-            return False
-        await bot.send_message(ADMIN_CHAT_ID, "✅ Бот запущен и видит этот чат.")
-        return True
-    except TelegramAPIError as exc:
-        logger.error(
-            "ADMIN CHAT CHECK FAILED (ADMIN_CHAT_ID=%s): %s", ADMIN_CHAT_ID, exc
+        chat_status = "✅ Бот состоит в чате" if chat_ok else "⚠️ Бот вне чата"
+        logger.info("Admin chat check: id=%s status=%s", ADMIN_CHAT_ID, member.status)
+    except TelegramAPIError:
+        logger.exception("Startup check failed")
+
+    raw_chat_id = os.getenv("STARTUP_CHAT_ID", "").strip()
+    if not raw_chat_id.isascii() or not raw_chat_id.isdecimal() or int(raw_chat_id) <= 0:
+        logger.info("Private startup report skipped: set STARTUP_CHAT_ID to a user ID")
+        return chat_ok
+
+    heading = "🟢 ПАУЗА · Бот запущен" if chat_ok else "🟠 ПАУЗА · Запуск с предупреждением"
+    try:
+        await bot.send_message(
+            int(raw_chat_id),
+            "\n".join((
+                f"<b>{heading}</b>",
+                "",
+                f"🤖 <b>Бот</b> · {html.escape(bot_name)}",
+                f"🕒 <b>Начало проверки</b> · {started_at:%d.%m.%Y %H:%M:%S} МСК",
+                f"📡 <b>Telegram</b> · {telegram_status}",
+                f"👥 <b>Чат тренеров</b> · {chat_status}",
+                "",
+                "📋 <b>Заявки и их статусы</b> · без изменений за время проверки",
+            )),
         )
-        return False
+    except TelegramAPIError:
+        logger.exception("Could not send private startup report")
+    return chat_ok
 
 
 # ----------------------------------------------------------------------------
